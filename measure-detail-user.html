@@ -1785,20 +1785,40 @@
         banner.textContent = text;
         banner.style.display = "block";
       }
+      function scheduledWindowText(w) {
+        var monthNames = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+        var month = w.frequency === "Annually" ? 10 : { Q1: 1, Q2: 4, Q3: 7, Q4: 10 }[w.quarter];
+        var year = 2000 + parseInt(w.fiscalYear.replace(/\D/g, ""), 10);
+        return windowLabel(w) + " (" + monthNames[month - 1] + " 1 - 30, " + year + ")";
+      }
+      function openOverrides(frequency) {
+        return reportingWindowOverrides
+          .filter(function (w) { return w.frequency === frequency && w.status === "Open"; })
+          .sort(function (a, b) { return (b.fiscalYear + (b.quarter || "")).localeCompare(a.fiscalYear + (a.quarter || "")); })
+          .map(function (w) { return windowLabel({ fiscalYear: w.fiscalYear, quarter: w.quarter || "" }); });
+      }
       function renderWindowBanner(openWindow) {
         if (!WINDOW_FREQUENCY) return;
-        var next = nextScheduledWindow(WINDOW_FREQUENCY, windowToday());
+        var today = windowToday();
+        var scheduled = scheduledWindows(today).filter(function (w) { return w.frequency === WINDOW_FREQUENCY; })[0] || null;
+        var next = nextScheduledWindow(WINDOW_FREQUENCY, today);
         var nextText = next ? " Next scheduled window: " + next + "." : "";
-        if (!openWindow) {
-          setWindowBanner(false, "No reporting window is currently open for this measure." + nextText + (IS_ADMIN_PAGE ? " Admins can still add or edit results." : "") + testDateNote());
+        var overrides = openOverrides(WINDOW_FREQUENCY);
+        var adminNote = IS_ADMIN_PAGE ? " Admins can add or edit at any time; override windows on Manage Reporting Windows." : "";
+        var how = function (w) { return WINDOW_FREQUENCY === "Quarterly" || hasRowFor(w) ? "Use the edit button on the " + windowLabel(w) + " row to enter results." : "Use New to enter results."; };
+
+        if (scheduled && openWindow && !openWindow.override) {
+          setWindowBanner(true, "Reporting window open: " + scheduledWindowText(scheduled) + ". " + how(openWindow) + (overrides.length > 1 ? " Also open by admin override: " + overrides.filter(function (o) { return o !== windowLabel(scheduled); }).join(", ") + "." : "") + adminNote + testDateNote());
           return;
         }
-        var how = WINDOW_FREQUENCY === "Quarterly" || hasRowFor(openWindow) ? "Use the edit button on the " + windowLabel(openWindow) + " row to enter results." : "Use New to enter results.";
-        if (openWindow.override) {
-          setWindowBanner(true, "Reporting window " + windowLabel(openWindow) + " is open by admin override (set on Manage Reporting Windows). " + how + nextText + testDateNote());
+        var lead = scheduled
+          ? "The scheduled " + scheduledWindowText(scheduled) + " window was closed early by an admin."
+          : "No scheduled reporting window is open today." + nextText;
+        if (overrides.length) {
+          setWindowBanner(true, lead + " Open by admin override: " + overrides.join(", ") + ". " + how(openWindow) + adminNote + testDateNote());
           return;
         }
-        setWindowBanner(true, "Reporting window open: " + windowLabel(openWindow) + ". " + how + (IS_ADMIN_PAGE ? " Override on Manage Reporting Windows." : "") + testDateNote());
+        setWindowBanner(false, lead + adminNote + testDateNote());
       }
       function updateNewButton(openWindow) {
         var btn = document.getElementById("btnNewActual");
