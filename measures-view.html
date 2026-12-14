@@ -641,6 +641,7 @@
                 <a onclick="exportTable('csv')">Export Measure Definitions (CSV)</a>
                 <a onclick="exportAllTabs('csv')">Export All Tabs (Multiple CSV)</a>
                 <a onclick="exportEndOfYearMetrics()">Export End of Year Metrics (CSV)</a>
+                {% if isAdmin %}<a onclick="recalculateAllYTD()">Recalculate Actual YTD (Quarterly Count)</a>{% endif %}
             </div>
         </div>
 
@@ -1650,6 +1651,85 @@ function getQuarterlyYTDActualsDataFromLiquid() {
     });
 
     return Promise.resolve({ headers, data });
+}
+
+// ============================================================
+// Admin: one-time repair of Actual (YTD) on every Quarterly (Count) measure.
+// Uses the actuals already rendered on this page; writes only rows whose YTD differs.
+// ============================================================
+function ytdDecimalPlaces(value) {
+    var str = String(value == null ? "" : value).trim();
+    var idx = str.indexOf(".");
+    return idx === -1 ? 0 : str.length - idx - 1;
+}
+function ytdSum(values) {
+    var places = 0;
+    values.forEach(function (v) { places = Math.max(places, ytdDecimalPlaces(v)); });
+    var factor = Math.pow(10, places);
+    var total = 0;
+    values.forEach(function (v) { total += Math.round((parseFloat(v) || 0) * factor); });
+    return (total / factor).toFixed(places);
+}
+function recalculateAllYTD() {
+    var quarterMap = { Q1: 1, Q2: 2, Q3: 3, Q4: 4 };
+    var countMeasures = {};
+    {% for measure in measureDefinitions.results.entities %}
+    {% if measure.ecm_reportingfrequency == 'Quarterly (Count)' %}
+    countMeasures["{{ measure.ecm_measureid | escape }}"] = "{{ measure.ecm_id | escape }}";
+    {% endif %}
+    {% endfor %}
+    var rows = [
+        {% for actual in allMeasureActuals.results.entities %}
+        { id: "{{ actual.ecm_measureactualid | escape }}", measureGuid: "{{ actual.measure_guid | escape }}", fiscalYear: "{{ actual.ecm_fiscalyear | escape }}", quarter: "{{ actual.ecm_quarter | escape }}", actual: "{{ actual.ecm_actual | escape }}", actualYTD: "{{ actual.ecm_actualytd | escape }}" }{% unless forloop.last %},{% endunless %}
+        {% endfor %}
+    ];
+    var groups = {};
+    rows.forEach(function (r) {
+        if (!countMeasures.hasOwnProperty(r.measureGuid) || !quarterMap[r.quarter]) return;
+        var key = r.measureGuid + "|" + r.fiscalYear;
+        (groups[key] = groups[key] || []).push(r);
+    });
+    var fixes = [];
+    Object.keys(groups).forEach(function (key) {
+        var list = groups[key].sort(function (a, b) { return quarterMap[a.quarter] - quarterMap[b.quarter]; });
+        var running = [];
+        list.forEach(function (r) {
+            running.push(r.actual);
+            var ytd = ytdSum(running);
+            if (r.actualYTD === "" || parseFloat(r.actualYTD) !== parseFloat(ytd)) {
+                fixes.push({ id: r.id, ytd: ytd, label: countMeasures[r.measureGuid] + " " + r.fiscalYear + " " + r.quarter + ": " + (r.actualYTD || "blank") + " -> " + ytd });
+            }
+        });
+    });
+    var measureCount = Object.keys(countMeasures).length;
+    if (!fixes.length) {
+        alert("Actual (YTD) is already correct on all " + measureCount + " Quarterly (Count) measures.");
+        return;
+    }
+    var preview = fixes.slice(0, 15).map(function (f) { return f.label; }).join("\n") + (fixes.length > 15 ? "\n... and " + (fixes.length - 15) + " more" : "");
+    if (!confirm(fixes.length + " Actual (YTD) value(s) across " + measureCount + " Quarterly (Count) measures will be updated:\n\n" + preview + "\n\nContinue?")) return;
+    var ok = 0, failed = [];
+    var queue = fixes.slice();
+    function next() {
+        if (!queue.length) {
+            alert("Updated " + ok + " row(s)." + (failed.length ? "\n\nFailed (" + failed.length + "):\n" + failed.slice(0, 15).join("\n") : ""));
+            return;
+        }
+        var batch = queue.splice(0, 5);
+        Promise.all(batch.map(function (f) {
+            return new Promise(function (resolve) {
+                webapi.safeAjax({
+                    type: "PATCH",
+                    contentType: "application/json",
+                    url: "/_api/ecm_measureactuals(" + f.id + ")",
+                    data: JSON.stringify({ ecm_actualytd: f.ytd }),
+                    success: function () { ok++; resolve(); },
+                    error: function (xhr) { failed.push(f.label + " (HTTP " + (xhr && xhr.status) + ")"); console.error("YTD update failed", f, xhr); resolve(); },
+                });
+            });
+        })).then(next);
+    }
+    next();
 }
 
 function getQuarterlyCountActualsDataFromLiquid() {

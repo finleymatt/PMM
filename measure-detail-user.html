@@ -472,6 +472,7 @@
       <attribute name="ecm_quarter" />
       <attribute name="ecm_reportingfrequency" />
       <attribute name="ecm_status" />
+      <attribute name="modifiedon" />
       <filter type="and">
         <condition attribute="statecode" operator="eq" value="0" />
       </filter>
@@ -1696,7 +1697,7 @@
       }
       var reportingWindowOverrides = [
         {% for w in reportingWindowRecords.results.entities %}
-        { frequency: "{{ w.ecm_reportingfrequency | escape }}", fiscalYear: "{{ w.ecm_fiscalyear | escape }}", quarter: "{{ w.ecm_quarter | escape }}", status: "{{ w.ecm_status | escape }}" }{% unless forloop.last %},{% endunless %}
+        { frequency: "{{ w.ecm_reportingfrequency | escape }}", fiscalYear: "{{ w.ecm_fiscalyear | escape }}", quarter: "{{ w.ecm_quarter | escape }}", status: "{{ w.ecm_status | escape }}", modifiedOn: "{{ w.modifiedon | date: 'yyyy-MM-dd' }}" }{% unless forloop.last %},{% endunless %}
         {% endfor %}
       ];
       var existingActualKeys = [
@@ -1722,6 +1723,27 @@
         if (a.frequency !== frequency || a.fiscalYear !== fiscalYear) return false;
         return frequency === "Annually" || (a.quarter || "") === (quarter || "");
       }
+      // Scheduled close date (the 30th of the opening month) for a window record
+      function windowCloseDate(frequency, fiscalYear, quarter) {
+        var month = frequency === "Annually" ? 10 : { Q1: 1, Q2: 4, Q3: 7, Q4: 10 }[quarter];
+        var year = 2000 + parseInt(String(fiscalYear).replace(/\D/g, ""), 10);
+        return month ? new Date(year, month - 1, 30) : null;
+      }
+      var OVERRIDE_REOPEN_DAYS = 90;
+      // What a Manage Reporting Windows record means today:
+      //  "Closed"  - switched Off: closes the period even during its scheduled dates
+      //  "Open"    - switched On and either the scheduled close has not passed yet, or an admin
+      //              switched it On after the scheduled close (a deliberate re-open, good for 90 days)
+      //  "Expired" - switched On during or before its scheduled dates and never switched Off; ignored
+      function effectiveOverride(w, today) {
+        if (w.status !== "Open") return "Closed";
+        var close = windowCloseDate(w.frequency, w.fiscalYear, w.quarter || "");
+        if (!close) return "Open";
+        if (today <= close) return "Open";
+        var modified = w.modifiedOn ? new Date(w.modifiedOn + "T00:00:00") : null;
+        if (modified && !isNaN(modified.getTime()) && modified > close && (today - modified) / 86400000 <= OVERRIDE_REOPEN_DAYS) return "Open";
+        return "Expired";
+      }
       function findOverride(frequency, fiscalYear, quarter) {
         for (var i = 0; i < reportingWindowOverrides.length; i++) {
           if (sameWindow(reportingWindowOverrides[i], frequency, fiscalYear, quarter)) return reportingWindowOverrides[i];
@@ -1730,7 +1752,10 @@
       }
       function isWindowOpen(frequency, fiscalYear, quarter, today) {
         var override = findOverride(frequency, fiscalYear, quarter);
-        if (override) return override.status === "Open";
+        if (override) {
+          var state = effectiveOverride(override, today);
+          if (state !== "Expired") return state === "Open";
+        }
         return scheduledWindows(today).some(function (w) { return sameWindow(w, frequency, fiscalYear, quarter); });
       }
       function currentOpenWindow(frequency, today) {
@@ -1740,7 +1765,7 @@
           if (isWindowOpen(frequency, scheduled[i].fiscalYear, scheduled[i].quarter, today)) return scheduled[i];
         }
         var manual = reportingWindowOverrides
-          .filter(function (w) { return w.frequency === frequency && w.status === "Open"; })
+          .filter(function (w) { return w.frequency === frequency && effectiveOverride(w, today) === "Open"; })
           .sort(function (a, b) { return (b.fiscalYear + (b.quarter || "")).localeCompare(a.fiscalYear + (a.quarter || "")); });
         return manual.length ? { frequency: frequency, fiscalYear: manual[0].fiscalYear, quarter: manual[0].quarter || "", override: true } : null;
       }
@@ -1792,9 +1817,16 @@
         return windowLabel(w) + " (" + monthNames[month - 1] + " 1 - 30, " + year + ")";
       }
       function openOverrides(frequency) {
+        var today = windowToday();
         return reportingWindowOverrides
-          .filter(function (w) { return w.frequency === frequency && w.status === "Open"; })
+          .filter(function (w) { return w.frequency === frequency && effectiveOverride(w, today) === "Open"; })
           .sort(function (a, b) { return (b.fiscalYear + (b.quarter || "")).localeCompare(a.fiscalYear + (a.quarter || "")); })
+          .map(function (w) { return windowLabel({ fiscalYear: w.fiscalYear, quarter: w.quarter || "" }); });
+      }
+      function expiredOverrides(frequency) {
+        var today = windowToday();
+        return reportingWindowOverrides
+          .filter(function (w) { return w.frequency === frequency && effectiveOverride(w, today) === "Expired"; })
           .map(function (w) { return windowLabel({ fiscalYear: w.fiscalYear, quarter: w.quarter || "" }); });
       }
       function renderWindowBanner(openWindow) {
@@ -1877,6 +1909,47 @@
         ensureOpenWindowRow(openWindow);
       }
       window.addEventListener("load", initReportingWindow);
+      // Admin only: if the running YTD on this page is wrong (rows saved before the YTD fix), repair it once and reload.
+      function healYTDOnLoad() {
+        if (!IS_ADMIN_PAGE || MEASURE_FREQUENCY !== "Quarterly (Count)") return;
+        var byYear = {};
+        measureActualsData.forEach(function (r) {
+          if (!quarterMap[r.quarter]) return;
+          (byYear[r.fiscalYear] = byYear[r.fiscalYear] || []).push(r);
+        });
+        var fixes = [];
+        Object.keys(byYear).forEach(function (fy) {
+          var rows = byYear[fy].sort(function (a, b) { return quarterMap[a.quarter] - quarterMap[b.quarter]; });
+          var running = [];
+          rows.forEach(function (r) {
+            running.push(r.actual);
+            var ytd = sumDecimals(running);
+            if (r.id && (r.actualYTD === "" || parseFloat(r.actualYTD) !== parseFloat(ytd))) fixes.push({ id: r.id, ytd: ytd, label: fy + " " + r.quarter });
+          });
+        });
+        if (!fixes.length) return;
+        var key = "tops_ytdheal_" + "{{ measGUID | escape }}" + "_" + fixes.map(function (f) { return f.id + ":" + f.ytd; }).join(",");
+        var done = false;
+        try { done = !!sessionStorage.getItem(key); } catch (e) {}
+        if (done) { console.warn("YTD: rows still differ after repair; not retrying this session.", fixes); return; }
+        try { sessionStorage.setItem(key, "1"); } catch (e) {}
+        console.log("YTD: repairing " + fixes.length + " row(s):", fixes.map(function (f) { return f.label + " -> " + f.ytd; }).join(", "));
+        Promise.all(fixes.map(function (f) {
+          return new Promise(function (resolve) {
+            webapi.safeAjax({
+              type: "PATCH",
+              contentType: "application/json",
+              url: "/_api/ecm_measureactuals(" + f.id + ")",
+              data: JSON.stringify({ ecm_actualytd: f.ytd }),
+              success: function () { resolve(true); },
+              error: function (xhr) { console.error("YTD repair failed for " + f.label, xhr); resolve(false); },
+            });
+          });
+        })).then(function (results) {
+          if (results.some(Boolean)) location.reload();
+        });
+      }
+      window.addEventListener("load", healYTDOnLoad);
 
       document.addEventListener("DOMContentLoaded", function () {
         var decimalInputs = ["editActual", "editActualYTD", "actual", "actualYTD"];

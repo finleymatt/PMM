@@ -355,6 +355,7 @@
       <attribute name="ecm_quarter" />
       <attribute name="ecm_reportingfrequency" />
       <attribute name="ecm_status" />
+      <attribute name="modifiedon" />
       <filter type="and">
         <condition attribute="statecode" operator="eq" value="0" />
       </filter>
@@ -419,11 +420,12 @@
           <h2 class="section-title">Automated Schedule</h2>
         </div>
         <p class="schedule-note">
-          Reporting windows open and close automatically on the calendar below. The measure pages compute this in the
-          browser from today's date, so no scheduled flow is needed. The toggles below are a manual override for one
-          period: switching a window <strong>On</strong> keeps it open outside its dates, and switching it
-          <strong>Off</strong> closes it early. During an open quarterly window, the first visit to a quarterly measure
-          creates its Actual row for that quarter.
+          Reporting windows open and close automatically on the calendar below; the measure pages compute this in the
+          browser from today's date, so no flow is needed. The toggles below override one period at a time:
+          switching a window <strong>Off</strong> closes it early, and switching it <strong>On</strong> after its
+          scheduled close re-opens it (for example, extending Q4 into November) for up to 90 days or until it is
+          switched Off. A window left On from its scheduled dates expires on its own at the scheduled close, so an old
+          period never shows as current by accident. The Effective Today column shows what each record means right now.
         </p>
         <div class="table-container">
           <table>
@@ -453,11 +455,12 @@
                 <th>Fiscal Year</th>
                 <th>Quarter</th>
                 <th>Open to Bureaus</th>
+                <th>Effective Today</th>
               </tr>
             </thead>
             <tbody id="reportingWindowsBody">
               <tr>
-                <td colspan="4" class="no-records">No matching record found.</td>
+                <td colspan="5" class="no-records">No matching record found.</td>
               </tr>
             </tbody>
           </table>
@@ -511,7 +514,8 @@
           frequency: "{{ record.ecm_reportingfrequency }}",
           fiscalYear: "{{ record.ecm_fiscalyear }}",
           quarter: "{{ record.ecm_quarter }}",
-          openToBureaus: "{{ record.ecm_status }}" === "Open"
+          openToBureaus: "{{ record.ecm_status }}" === "Open",
+          modifiedOn: "{{ record.modifiedon | date: 'yyyy-MM-dd' }}"
         }{% unless forloop.last %},{% endunless %}
         {% endfor %}
       ];
@@ -544,6 +548,36 @@
       }
       function formatShortDate(d) {
         return MONTH_NAMES[d.getMonth()] + " " + d.getDate() + ", " + d.getFullYear();
+      }
+      // Scheduled close date (the 30th of the opening month) for a window record
+      function windowCloseDate(frequency, fiscalYear, quarter) {
+        var month = frequency === "Annually" ? 10 : { Q1: 1, Q2: 4, Q3: 7, Q4: 10 }[quarter];
+        var year = 2000 + parseInt(String(fiscalYear).replace(/\D/g, ""), 10);
+        return month ? new Date(year, month - 1, 30) : null;
+      }
+      var OVERRIDE_REOPEN_DAYS = 90;
+      // Same rule as the measure pages: On counts while the scheduled close has not passed, or for 90 days
+      // after an admin switches it On following the scheduled close (a deliberate re-open). Otherwise it is expired.
+      function effectiveState(w, today) {
+        if (!w.openToBureaus) return { state: "Closed" };
+        var close = windowCloseDate(w.frequency, w.fiscalYear, w.quarter || "");
+        if (!close) return { state: "Open" };
+        if (today <= close) return { state: "Open", until: close };
+        var modified = w.modifiedOn ? new Date(w.modifiedOn + "T00:00:00") : null;
+        if (modified && !isNaN(modified.getTime()) && modified > close) {
+          var until = new Date(modified.getTime() + OVERRIDE_REOPEN_DAYS * 86400000);
+          if (today <= until) return { state: "Open", reopened: modified, until: until };
+        }
+        return { state: "Expired", close: close };
+      }
+      function effectiveText(w) {
+        var today = new Date();
+        today.setHours(0, 0, 0, 0);
+        var e = effectiveState(w, today);
+        if (e.state === "Closed") return "Closed";
+        if (e.state === "Expired") return "Expired on " + formatShortDate(e.close) + " (switch Off, then On again to re-open)";
+        if (e.reopened) return "Open - re-opened " + formatShortDate(e.reopened) + ", until switched Off or " + formatShortDate(e.until);
+        return "Open - closes " + formatShortDate(e.until);
       }
       function renderSchedule() {
         var tbody = document.getElementById("scheduleBody");
@@ -603,7 +637,7 @@
         var windows = getFilteredWindows();
         if (windows.length === 0) {
           tbody.innerHTML =
-            '<tr><td colspan="4" class="no-records">No matching record found.</td></tr>';
+            '<tr><td colspan="5" class="no-records">No matching record found.</td></tr>';
           return;
         }
         // Sort: by fiscal year (ascending), then by quarter (ascending)
@@ -632,6 +666,7 @@
             "</label>" +
             '<span class="toggle-label">' + statusText + "</span>" +
             "</div></td>" +
+            "<td>" + effectiveText(w) + "</td>" +
             "</tr>";
         });
         tbody.innerHTML = html;

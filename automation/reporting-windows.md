@@ -14,19 +14,38 @@ The measure detail pages compute the open reporting window from today's date. No
 
 ## Override
 
-An `ecm_reportingwindows` record for a period wins over the calendar. Switch a window **On** on Manage Reporting
-Windows to keep it open outside its dates, or **Off** to close it early. Periods with no record follow the calendar.
+An `ecm_reportingwindows` record switched On or Off on Manage Reporting Windows overrides the calendar for that
+one period. What a record means today:
+
+| Record | Meaning |
+|---|---|
+| Off | Closed, even during its scheduled dates (close early). |
+| On, scheduled close not yet passed | Open. Expires on its own at the scheduled close. |
+| On, switched On **after** its scheduled close | A deliberate re-open (for example, extending Q4 into November). Open until switched Off or 90 days after it was switched On. |
+| On, switched On during or before its scheduled dates and never switched Off | Expired. Ignored, so an old period never shows as current. Switch Off, then On again to re-open it. |
+
+The rule uses the record's `modifiedon` date, so no new Dataverse column is needed. The Manage page shows the
+result per record in its Effective Today column.
 
 ## What the pages do
 
 | Page | Behaviour |
 |---|---|
 | `measure-detail-user.html` | Banner shows the open window or the calendar. A row is editable only while its `ecm_status` is open **and** its window is open. Annual: **New** shows only while the Annual window is open and no row exists for that FY; FY is pre-selected and locked. Quarterly: the first visit during an open window creates the row for that quarter with `ecm_status` = true and the measure target copied in. |
-| `measure-detail-admin.html` | Same banner and auto-create. New, edit and delete stay unrestricted; FY and quarter are pre-selected but not locked. |
+| `measure-detail-admin.html` | Same banner and auto-create. New, edit and delete stay unrestricted; FY and quarter are pre-selected but not locked. On load, if any Quarterly (Count) row's YTD is wrong it is repaired and the page reloads once. |
 | `reporting-windows.html` | Automated Schedule table with the next occurrence of each window; toggles are the override. |
 
 Auto-create does a live Web API `GET` for the quarter first, so two users opening the same measure do not create
 two rows, and marks the browser session so a stale page cache cannot create a second one.
+
+## YTD repair
+
+Rows saved before the YTD fix keep the wrong Actual (YTD). Two repairs exist:
+
+- Admin Export menu on the measures list: **Recalculate Actual YTD (Quarterly Count)** recomputes the running YTD for
+  every quarterly-count row on the page and writes only the rows that differ. Run it once per environment after
+  deploying.
+- Opening a measure on the admin detail page repairs that measure's rows automatically.
 
 ## Prerequisites in Power Pages
 
