@@ -2443,20 +2443,21 @@
         var day = today.getDate();
         var fy = fiscalYearLabel(today.getFullYear());
         var quarterByMonth = { 1: "Q1", 4: "Q2", 7: "Q3", 10: "Q4" };
+        var lastDay = new Date(today.getFullYear(), month, 0).getDate();
         var open = [];
-        if (day <= 30 && quarterByMonth[month]) open.push({ frequency: "Quarterly", fiscalYear: fy, quarter: quarterByMonth[month] });
-        if (day <= 30 && month === 10) open.push({ frequency: "Annually", fiscalYear: fy, quarter: "" });
+        if (day <= lastDay && quarterByMonth[month]) open.push({ frequency: "Quarterly", fiscalYear: fy, quarter: quarterByMonth[month] });
+        if (day <= lastDay && month === 10) open.push({ frequency: "Annually", fiscalYear: fy, quarter: "" });
         return open;
       }
       function sameWindow(a, frequency, fiscalYear, quarter) {
         if (a.frequency !== frequency || a.fiscalYear !== fiscalYear) return false;
         return frequency === "Annually" || (a.quarter || "") === (quarter || "");
       }
-      // Scheduled close date (the 30th of the opening month) for a window record
+      // Scheduled close date (the last day of the opening month) for a window record
       function windowCloseDate(frequency, fiscalYear, quarter) {
         var month = frequency === "Annually" ? 10 : { Q1: 1, Q2: 4, Q3: 7, Q4: 10 }[quarter];
         var year = 2000 + parseInt(String(fiscalYear).replace(/\D/g, ""), 10);
-        return month ? new Date(year, month - 1, 30) : null;
+        return month ? new Date(year, month, 0) : null;
       }
       var OVERRIDE_REOPEN_DAYS = 90;
       // What a Manage Reporting Windows record means today:
@@ -2505,9 +2506,9 @@
         var quarterByMonth = { 1: "Q1", 4: "Q2", 7: "Q3", 10: "Q4" };
         for (var year = today.getFullYear(); year <= today.getFullYear() + 1; year++) {
           for (var i = 0; i < months.length; i++) {
-            var closes = new Date(year, months[i] - 1, 30);
+            var closes = new Date(year, months[i], 0);
             if (closes >= today) {
-              return fiscalYearLabel(year) + (frequency === "Quarterly" ? " " + quarterByMonth[months[i]] : "") + ", " + monthNames[months[i] - 1] + " 1 - 30, " + year;
+              return fiscalYearLabel(year) + (frequency === "Quarterly" ? " " + quarterByMonth[months[i]] : "") + ", " + monthNames[months[i] - 1] + " 1 - " + closes.getDate() + ", " + year;
             }
           }
         }
@@ -2543,7 +2544,7 @@
         var monthNames = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
         var month = w.frequency === "Annually" ? 10 : { Q1: 1, Q2: 4, Q3: 7, Q4: 10 }[w.quarter];
         var year = 2000 + parseInt(w.fiscalYear.replace(/\D/g, ""), 10);
-        return windowLabel(w) + " (" + monthNames[month - 1] + " 1 - 30, " + year + ")";
+        return windowLabel(w) + " (" + monthNames[month - 1] + " 1 - " + new Date(year, month, 0).getDate() + ", " + year + ")";
       }
       function openOverrides(frequency) {
         var today = windowToday();

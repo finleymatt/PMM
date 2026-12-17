@@ -13,9 +13,6 @@
         margin: 0;
         padding: 0;
         background-color: #f5f5f5;
-        display: flex;
-        flex-direction: column;
-        min-height: 100vh;
       }
       /* Header */
       .site-header {
@@ -50,8 +47,9 @@
       }
       /* Main content area */
       .page-container {
-        flex: 1;
-        padding: 40px 80px;
+        max-width: 1400px;
+        margin: 0 auto;
+        padding: 24px clamp(16px, 5vw, 80px) 48px;
       }
       .page-title {
         text-align: center;
@@ -441,6 +439,22 @@
             <tbody id="scheduleBody"></tbody>
           </table>
         </div>
+        <p class="schedule-note" style="margin-top: 12px">
+          <a href="#" id="toggleUpcomingLink" onclick="toggleUpcoming(); return false;">Show every upcoming window through FY30</a>
+        </p>
+        <div class="table-container" id="upcomingContainer" style="display: none">
+          <table>
+            <thead>
+              <tr>
+                <th>Window</th>
+                <th>Opens</th>
+                <th>Closes</th>
+                <th>Status Today</th>
+              </tr>
+            </thead>
+            <tbody id="upcomingBody"></tbody>
+          </table>
+        </div>
       </div>
       <!-- Available Reporting Windows Table -->
       <div class="section">
@@ -538,22 +552,22 @@
       function nextOccurrence(rule, today) {
         var year = today.getFullYear();
         var opens = new Date(year, rule.month - 1, 1);
-        var closes = new Date(year, rule.month - 1, 30);
+        var closes = new Date(year, rule.month, 0);
         if (today > closes) {
           year += 1;
           opens = new Date(year, rule.month - 1, 1);
-          closes = new Date(year, rule.month - 1, 30);
+          closes = new Date(year, rule.month, 0);
         }
         return { fiscalYear: fiscalYearLabel(year), opens: opens, closes: closes, isOpenNow: today >= opens && today <= closes };
       }
       function formatShortDate(d) {
         return MONTH_NAMES[d.getMonth()] + " " + d.getDate() + ", " + d.getFullYear();
       }
-      // Scheduled close date (the 30th of the opening month) for a window record
+      // Scheduled close date (the last day of the opening month) for a window record
       function windowCloseDate(frequency, fiscalYear, quarter) {
         var month = frequency === "Annually" ? 10 : { Q1: 1, Q2: 4, Q3: 7, Q4: 10 }[quarter];
         var year = 2000 + parseInt(String(fiscalYear).replace(/\D/g, ""), 10);
-        return month ? new Date(year, month - 1, 30) : null;
+        return month ? new Date(year, month, 0) : null;
       }
       var OVERRIDE_REOPEN_DAYS = 90;
       // Same rule as the measure pages: On counts while the scheduled close has not passed, or for 90 days
@@ -592,7 +606,7 @@
             rule.frequency,
             rule.period,
             MONTH_NAMES[rule.month - 1] + " 1",
-            MONTH_NAMES[rule.month - 1] + " 30",
+            MONTH_NAMES[rule.month - 1] + " " + new Date(2001, rule.month, 0).getDate(),
             label + ": " + formatShortDate(next.opens) + " - " + formatShortDate(next.closes) + (next.isOpenNow ? " (open now)" : ""),
           ];
           var row = document.createElement("tr");
@@ -603,6 +617,50 @@
           });
           tbody.appendChild(row);
         });
+      }
+      // Every window from today through FY30, with what it means today (calendar plus any toggle record)
+      var UPCOMING_LAST_FY = 2030;
+      function renderUpcoming() {
+        var tbody = document.getElementById("upcomingBody");
+        if (!tbody) return;
+        var today = new Date();
+        today.setHours(0, 0, 0, 0);
+        tbody.innerHTML = "";
+        for (var year = today.getFullYear(); year <= UPCOMING_LAST_FY; year++) {
+          WINDOW_SCHEDULE.forEach(function (rule) {
+            var opens = new Date(year, rule.month - 1, 1);
+            var closes = new Date(year, rule.month, 0);
+            if (closes < today) return;
+            var fy = fiscalYearLabel(year);
+            var quarter = rule.frequency === "Quarterly" ? rule.period : "";
+            var record = reportingWindows.filter(function (w) {
+              return w.frequency === rule.frequency && w.fiscalYear === fy && (rule.frequency === "Annually" || w.quarter === quarter);
+            })[0];
+            var status;
+            if (record) {
+              status = "Toggle record: " + effectiveText(record);
+            } else if (today >= opens && today <= closes) {
+              status = "Open now (scheduled)";
+            } else {
+              status = "Scheduled";
+            }
+            var row = document.createElement("tr");
+            [rule.frequency + " " + fy + (quarter ? " " + quarter : ""), formatShortDate(opens), formatShortDate(closes), status].forEach(function (text) {
+              var td = document.createElement("td");
+              td.textContent = text;
+              row.appendChild(td);
+            });
+            tbody.appendChild(row);
+          });
+        }
+      }
+      function toggleUpcoming() {
+        var box = document.getElementById("upcomingContainer");
+        var link = document.getElementById("toggleUpcomingLink");
+        var show = box.style.display === "none";
+        if (show) renderUpcoming();
+        box.style.display = show ? "" : "none";
+        link.textContent = show ? "Hide upcoming windows" : "Show every upcoming window through FY30";
       }
       renderSchedule();
       console.log(JSON.stringify(reportingWindows, null, 2));
@@ -757,39 +815,53 @@
       // ============================================================
       // Flow HTTP Request
       // ============================================================
+      // Updates the window record. Tries the portal Web API first (no flow needed); if that is not enabled
+      // for ecm_reportingwindows, falls back to the Power Automate flow for this environment.
       function callToggleFlow(windowData, newState) {
-        var payload = {
-          id: windowData.id,
-          fiscalYear: windowData.fiscalYear,
-          quarter: windowData.quarter,
-          reportingFrequency: windowData.frequency,
-          status: newState ? "Open" : "Closed",
-        };
-        $.ajax({
-          type: "POST",
-          url: ACTIVE_FLOW_URL,
+        var status = newState ? "Open" : "Closed";
+        var windowDesc = windowData.frequency + " - " + windowData.fiscalYear + (windowData.quarter ? " " + windowData.quarter : "");
+        function applied() {
+          windowData.openToBureaus = newState;
+          var d = new Date();
+          windowData.modifiedOn = d.getFullYear() + "-" + ("0" + (d.getMonth() + 1)).slice(-2) + "-" + ("0" + d.getDate()).slice(-2);
+          renderTable();
+          showSuccessNotification("Reporting window (" + windowDesc + ") has been " + (newState ? "opened" : "closed") + " to bureaus. Measure pages pick this up within about 15 minutes.");
+        }
+        function describe(xhr) {
+          var msg = "";
+          if (xhr && xhr.responseJSON && xhr.responseJSON.error && xhr.responseJSON.error.message) msg = xhr.responseJSON.error.message;
+          else if (xhr && xhr.responseText) { try { msg = JSON.parse(xhr.responseText).error.message; } catch (e) { msg = String(xhr.responseText).slice(0, 200); } }
+          return "HTTP " + (xhr && xhr.status) + (msg ? ": " + msg : "");
+        }
+        function viaFlow(apiError) {
+          $.ajax({
+            type: "POST",
+            url: ACTIVE_FLOW_URL,
+            contentType: "application/json",
+            data: JSON.stringify({ id: windowData.id, fiscalYear: windowData.fiscalYear, quarter: windowData.quarter, reportingFrequency: windowData.frequency, status: status }),
+            success: applied,
+            error: function (xhr) {
+              var flowError = describe(xhr);
+              var hint = /not enabled|Disabled/i.test(flowError)
+                ? " The Power Automate flow for this environment is turned off. Turn it on in Power Automate, or enable the Web API for ecm_reportingwindows (site settings Webapi/ecm_reportingwindows/enabled and /fields) so the page can update the record directly."
+                : "";
+              console.error("Reporting window update failed. Web API:", apiError, "Flow:", flowError);
+              showErrorNotification("Could not update the reporting window. Web API: " + apiError + ". Flow: " + flowError + "." + hint);
+            },
+          });
+        }
+        if (typeof webapi === "undefined" || !webapi.safeAjax) {
+          viaFlow("not available on this page");
+          return;
+        }
+        webapi.safeAjax({
+          type: "PATCH",
           contentType: "application/json",
-          data: JSON.stringify(payload),
-          success: function (data) {
-            // Update local state
-            windowData.openToBureaus = newState;
-            renderTable();
-            var action = newState ? "opened" : "closed";
-            var windowDesc = windowData.frequency + " - " + windowData.fiscalYear;
-            if (windowData.quarter) {
-              windowDesc += " " + windowData.quarter;
-            }
-            showSuccessNotification(
-              "Reporting window (" + windowDesc + ") has been " + action + " to bureaus. Changes may take up to 10 minutes to reflect in the system."
-            );
-          },
-          error: function (xhr, textStatus, errorThrown) {
-            var errorMsg =
-              "Failed to update reporting window. Please try again.";
-            if (xhr.responseJSON && xhr.responseJSON.error && xhr.responseJSON.error.message) {
-              errorMsg = xhr.responseJSON.error.message;
-            }
-            showErrorNotification(errorMsg);
+          url: "/_api/ecm_reportingwindowses(" + windowData.id + ")",
+          data: JSON.stringify({ ecm_status: status }),
+          success: applied,
+          error: function (xhr) {
+            viaFlow(describe(xhr));
           },
         });
         pendingToggle = null;

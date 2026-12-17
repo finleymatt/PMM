@@ -6,11 +6,11 @@ The measure detail pages compute the open reporting window from today's date. No
 
 | Frequency | Period | Open | FY label |
 |---|---|---|---|
-| Quarterly | Q1 | Jan 1 - 30 | calendar year (Jan 2027 = FY27 Q1) |
+| Quarterly | Q1 | Jan 1 - 31 | calendar year (Jan 2027 = FY27 Q1) |
 | Quarterly | Q2 | Apr 1 - 30 | calendar year |
-| Quarterly | Q3 | Jul 1 - 30 | calendar year |
-| Quarterly | Q4 | Oct 1 - 30 | calendar year |
-| Annually | Full year | Oct 1 - 30 | calendar year (Oct 2026 = FY26) |
+| Quarterly | Q3 | Jul 1 - 31 | calendar year |
+| Quarterly | Q4 | Oct 1 - 31 | calendar year |
+| Annually | Full year | Oct 1 - 31 | calendar year (Oct 2026 = FY26) |
 
 ## Override
 
@@ -20,6 +20,8 @@ one period. What a record means today:
 | Record | Meaning |
 |---|---|
 | Off | Closed, even during its scheduled dates (close early). |
+
+Windows close on the last day of their opening month (Jan 31, Apr 30, Jul 31, Oct 31).
 | On, scheduled close not yet passed | Open. Expires on its own at the scheduled close. |
 | On, switched On **after** its scheduled close | A deliberate re-open (for example, extending Q4 into November). Open until switched Off or 90 days after it was switched On. |
 | On, switched On during or before its scheduled dates and never switched Off | Expired. Ignored, so an old period never shows as current. Switch Off, then On again to re-open it. |
@@ -46,6 +48,13 @@ Rows saved before the YTD fix keep the wrong Actual (YTD). Two repairs exist:
   every quarterly-count row on the page and writes only the rows that differ. Run it once per environment after
   deploying.
 - Opening a measure on the admin detail page repairs that measure's rows automatically.
+
+## Toggling a window on Manage Reporting Windows
+
+The toggle updates the `ecm_reportingwindows` record through the portal Web API first and falls back to the
+Power Automate HTTP flow for the environment if the Web API is not enabled for that table. To drop the flow
+dependency entirely, add site settings `Webapi/ecm_reportingwindows/enabled` = `true` and
+`Webapi/ecm_reportingwindows/fields` = `ecm_status`, and give the admin web role Write on the table.
 
 ## Prerequisites in Power Pages
 
