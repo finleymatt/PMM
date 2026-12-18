@@ -152,6 +152,13 @@
         font-size: 14px;
         line-height: 1.5;
       }
+      .show-all-label {
+        display: inline-block;
+        margin-left: 16px;
+        font-size: 14px;
+        color: #333;
+        cursor: pointer;
+      }
       .no-records {
         padding: 40px 16px;
         text-align: center;
@@ -411,6 +418,7 @@
           </div>
         </div>
         <a href="#" id="clearSearch" class="clear-search" onclick="clearFilters(); return false;">Clear Search</a>
+        <label class="show-all-label"><input type="checkbox" id="showAllWindows" onchange="renderTable()" /> Show all windows</label>
       </div>
       <!-- Automated Schedule -->
       <div class="section">
@@ -529,11 +537,15 @@
           fiscalYear: "{{ record.ecm_fiscalyear }}",
           quarter: "{{ record.ecm_quarter }}",
           openToBureaus: "{{ record.ecm_status }}" === "Open",
-          modifiedOn: "{{ record.modifiedon | date: 'yyyy-MM-dd' }}"
+          modifiedOn: "{{ record.modifiedon | date: 'yyyy-MM-dd' }}",
+          modifiedRaw: "{{ record.modifiedon | escape }}"
         }{% unless forloop.last %},{% endunless %}
         {% endfor %}
       ];
       console.log("reportingWindows loaded:", reportingWindows.length, "records");
+      reportingWindows.forEach(function (w) {
+        console.log("  record " + w.id + ": " + w.frequency + " " + w.fiscalYear + " " + (w.quarter || "") + ", status " + (w.openToBureaus ? "Open" : "Closed") + ", modified " + w.modifiedOn + " (" + w.modifiedRaw + ")");
+      });
       // ============================================================
       // Automated schedule (same rules as the measure detail pages)
       // Fiscal year label = calendar year of the month the window opens.
@@ -569,6 +581,15 @@
         var year = 2000 + parseInt(String(fiscalYear).replace(/\D/g, ""), 10);
         return month ? new Date(year, month, 0) : null;
       }
+      // Accepts yyyy-MM-dd or any date string the browser can parse; null when unknown
+      function parseWindowDate(value) {
+        if (!value) return null;
+        var m = /^(\d{4})-(\d{2})-(\d{2})/.exec(String(value).trim());
+        var d = m ? new Date(+m[1], +m[2] - 1, +m[3]) : new Date(Date.parse(String(value)));
+        if (isNaN(d.getTime())) return null;
+        d.setHours(0, 0, 0, 0);
+        return d;
+      }
       var OVERRIDE_REOPEN_DAYS = 90;
       // Same rule as the measure pages: On counts while the scheduled close has not passed, or for 90 days
       // after an admin switches it On following the scheduled close (a deliberate re-open). Otherwise it is expired.
@@ -577,8 +598,8 @@
         var close = windowCloseDate(w.frequency, w.fiscalYear, w.quarter || "");
         if (!close) return { state: "Open" };
         if (today <= close) return { state: "Open", until: close };
-        var modified = w.modifiedOn ? new Date(w.modifiedOn + "T00:00:00") : null;
-        if (modified && !isNaN(modified.getTime()) && modified > close) {
+        var modified = parseWindowDate(w.modifiedOn) || parseWindowDate(w.modifiedRaw);
+        if (modified && modified > close) {
           var until = new Date(modified.getTime() + OVERRIDE_REOPEN_DAYS * 86400000);
           if (today <= until) return { state: "Open", reopened: modified, until: until };
         }
@@ -672,6 +693,8 @@
       // Filter Logic
       // ============================================================
       function getFilteredWindows() {
+        var showAll = document.getElementById("showAllWindows");
+        if (showAll && showAll.checked) return reportingWindows.slice();
         var frequency = document.getElementById("reportingFrequency").value;
         var fiscalYear = document.getElementById("fiscalYear").value;
         var quarter = document.getElementById("quarter").value;
@@ -820,12 +843,34 @@
       function callToggleFlow(windowData, newState) {
         var status = newState ? "Open" : "Closed";
         var windowDesc = windowData.frequency + " - " + windowData.fiscalYear + (windowData.quarter ? " " + windowData.quarter : "");
-        function applied() {
+        function applied(source) {
           windowData.openToBureaus = newState;
           var d = new Date();
           windowData.modifiedOn = d.getFullYear() + "-" + ("0" + (d.getMonth() + 1)).slice(-2) + "-" + ("0" + d.getDate()).slice(-2);
           renderTable();
-          showSuccessNotification("Reporting window (" + windowDesc + ") has been " + (newState ? "opened" : "closed") + " to bureaus. Measure pages pick this up within about 15 minutes.");
+          var base = "Reporting window (" + windowDesc + ") has been " + (newState ? "opened" : "closed") + " to bureaus.";
+          if (source === "webapi") {
+            showSuccessNotification(base + " Saved to Dataverse. Measure pages pick this up within about 15 minutes.");
+            return;
+          }
+          // The flow answers before it finishes, so read the record back to confirm the change really landed
+          if (typeof webapi === "undefined" || !webapi.safeAjax) {
+            showSuccessNotification(base + " Accepted by the flow; refresh in a few minutes and tick Show all windows to confirm.");
+            return;
+          }
+          setTimeout(function () {
+            webapi.safeAjax({
+              type: "GET",
+              url: "/_api/ecm_reportingwindowses(" + windowData.id + ")?$select=ecm_status",
+              success: function (data) {
+                if (data && data.ecm_status === status) showSuccessNotification(base + " Confirmed in Dataverse. Measure pages pick this up within about 15 minutes.");
+                else showErrorNotification("The flow accepted the request but the record still shows \"" + (data && data.ecm_status) + "\". Check the flow's run history in Power Automate for a failed run.");
+              },
+              error: function () {
+                showSuccessNotification(base + " Accepted by the flow; it could not be confirmed from this page. Refresh in a few minutes and tick Show all windows to check.");
+              },
+            });
+          }, 4000);
         }
         function describe(xhr) {
           var msg = "";
@@ -839,7 +884,7 @@
             url: ACTIVE_FLOW_URL,
             contentType: "application/json",
             data: JSON.stringify({ id: windowData.id, fiscalYear: windowData.fiscalYear, quarter: windowData.quarter, reportingFrequency: windowData.frequency, status: status }),
-            success: applied,
+            success: function () { applied("flow"); },
             error: function (xhr) {
               var flowError = describe(xhr);
               var hint = /not enabled|Disabled/i.test(flowError)
@@ -859,7 +904,7 @@
           contentType: "application/json",
           url: "/_api/ecm_reportingwindowses(" + windowData.id + ")",
           data: JSON.stringify({ ecm_status: status }),
-          success: applied,
+          success: function () { applied("webapi"); },
           error: function (xhr) {
             viaFlow(describe(xhr));
           },
