@@ -526,6 +526,13 @@
       } else {
         ACTIVE_FLOW_URL = FLOW_URL_PROD;
       }
+      function rwLog() {
+        var args = Array.prototype.slice.call(arguments);
+        args.unshift("[ReportingWindows]");
+        console.log.apply(console, args);
+      }
+      rwLog("host:", hostname, "-> flow environment:", ACTIVE_FLOW_URL === FLOW_URL_DEV ? "DEV" : ACTIVE_FLOW_URL === FLOW_URL_TEST ? "TEST" : "PROD", "| flow host:", (ACTIVE_FLOW_URL.match(/^https:\/\/([^/]+)/) || [])[1], "| workflow id:", (ACTIVE_FLOW_URL.match(/workflows\/([^/]+)/) || [])[1]);
+      rwLog("portal Web API helper available:", typeof webapi !== "undefined" && !!webapi.safeAjax);
       // ============================================================
       // Reporting Windows Data
       // ============================================================
@@ -843,6 +850,20 @@
       function callToggleFlow(windowData, newState) {
         var status = newState ? "Open" : "Closed";
         var windowDesc = windowData.frequency + " - " + windowData.fiscalYear + (windowData.quarter ? " " + windowData.quarter : "");
+        var startedAt = Date.now();
+        rwLog("---- toggle START:", windowDesc, "| record id:", windowData.id, "| current status:", windowData.openToBureaus ? "Open" : "Closed", "-> requested:", status);
+        function elapsed() { return (Date.now() - startedAt) + "ms"; }
+        function body(xhr) {
+          if (!xhr) return "(no response object)";
+          var t = xhr.responseText || "";
+          return t.length > 600 ? t.slice(0, 600) + "..." : t || "(empty body)";
+        }
+        function describe(xhr) {
+          var msg = "";
+          if (xhr && xhr.responseJSON && xhr.responseJSON.error && xhr.responseJSON.error.message) msg = xhr.responseJSON.error.message;
+          else if (xhr && xhr.responseText) { try { msg = JSON.parse(xhr.responseText).error.message; } catch (e) { msg = String(xhr.responseText).slice(0, 200); } }
+          return "HTTP " + (xhr && xhr.status) + " " + (xhr && xhr.statusText || "") + (msg ? ": " + msg : "");
+        }
         function applied(source) {
           windowData.openToBureaus = newState;
           var d = new Date();
@@ -850,63 +871,90 @@
           renderTable();
           var base = "Reporting window (" + windowDesc + ") has been " + (newState ? "opened" : "closed") + " to bureaus.";
           if (source === "webapi") {
+            rwLog("RESULT: saved directly through the portal Web API in", elapsed(), "- record", windowData.id, "is now", status);
             showSuccessNotification(base + " Saved to Dataverse. Measure pages pick this up within about 15 minutes.");
             return;
           }
-          // The flow answers before it finishes, so read the record back to confirm the change really landed
           if (typeof webapi === "undefined" || !webapi.safeAjax) {
+            rwLog("RESULT: flow accepted the request in", elapsed(), "but the Web API helper is missing, so the saved value cannot be read back from this page.");
             showSuccessNotification(base + " Accepted by the flow; refresh in a few minutes and tick Show all windows to confirm.");
             return;
           }
+          rwLog("flow accepted the request in", elapsed(), "- the flow replies before it finishes, waiting 4s then reading the record back...");
           setTimeout(function () {
+            var verifyUrl = "/_api/ecm_reportingwindowses(" + windowData.id + ")?$select=ecm_status";
+            rwLog("verify GET", verifyUrl);
             webapi.safeAjax({
               type: "GET",
-              url: "/_api/ecm_reportingwindowses(" + windowData.id + ")?$select=ecm_status",
+              url: verifyUrl,
               success: function (data) {
-                if (data && data.ecm_status === status) showSuccessNotification(base + " Confirmed in Dataverse. Measure pages pick this up within about 15 minutes.");
-                else showErrorNotification("The flow accepted the request but the record still shows \"" + (data && data.ecm_status) + "\". Check the flow's run history in Power Automate for a failed run.");
+                rwLog("verify response:", JSON.stringify(data));
+                if (data && data.ecm_status === status) {
+                  rwLog("RESULT: confirmed - record", windowData.id, "is", status, "in Dataverse.");
+                  showSuccessNotification(base + " Confirmed in Dataverse. Measure pages pick this up within about 15 minutes.");
+                } else {
+                  rwLog("RESULT: NOT SAVED - flow said OK but the record still reads", data && data.ecm_status, "- open the flow's run history in Power Automate and look for a failed run at", new Date(startedAt).toLocaleTimeString());
+                  showErrorNotification("The flow accepted the request but the record still shows \"" + (data && data.ecm_status) + "\". Check the flow's run history in Power Automate for a failed run.");
+                }
               },
-              error: function () {
+              error: function (xhr) {
+                rwLog("verify GET failed:", describe(xhr), "| body:", body(xhr));
+                rwLog("RESULT: flow accepted the request; it could not be confirmed because the Web API cannot read ecm_reportingwindows (HTTP " + (xhr && xhr.status) + "). A 404 here means the Webapi/ecm_reportingwindows/enabled site setting is missing; 403 means the admin web role lacks Read on that table.");
                 showSuccessNotification(base + " Accepted by the flow; it could not be confirmed from this page. Refresh in a few minutes and tick Show all windows to check.");
               },
             });
           }, 4000);
         }
-        function describe(xhr) {
-          var msg = "";
-          if (xhr && xhr.responseJSON && xhr.responseJSON.error && xhr.responseJSON.error.message) msg = xhr.responseJSON.error.message;
-          else if (xhr && xhr.responseText) { try { msg = JSON.parse(xhr.responseText).error.message; } catch (e) { msg = String(xhr.responseText).slice(0, 200); } }
-          return "HTTP " + (xhr && xhr.status) + (msg ? ": " + msg : "");
-        }
         function viaFlow(apiError) {
+          var payload = { id: windowData.id, fiscalYear: windowData.fiscalYear, quarter: windowData.quarter, reportingFrequency: windowData.frequency, status: status };
+          rwLog("step 2: POST to Power Automate flow", (ACTIVE_FLOW_URL.match(/^https:\/\/[^/]+\/workflows\/[^/]+/) || [ACTIVE_FLOW_URL])[0], "| payload:", JSON.stringify(payload));
           $.ajax({
             type: "POST",
             url: ACTIVE_FLOW_URL,
             contentType: "application/json",
-            data: JSON.stringify({ id: windowData.id, fiscalYear: windowData.fiscalYear, quarter: windowData.quarter, reportingFrequency: windowData.frequency, status: status }),
-            success: function () { applied("flow"); },
+            data: JSON.stringify(payload),
+            success: function (data, textStatus, xhr) {
+              rwLog("flow response:", "HTTP " + (xhr && xhr.status), "| body:", body(xhr));
+              applied("flow");
+            },
             error: function (xhr) {
               var flowError = describe(xhr);
+              rwLog("flow FAILED:", flowError, "| body:", body(xhr));
               var hint = /not enabled|Disabled/i.test(flowError)
                 ? " The Power Automate flow for this environment is turned off. Turn it on in Power Automate, or enable the Web API for ecm_reportingwindows (site settings Webapi/ecm_reportingwindows/enabled and /fields) so the page can update the record directly."
                 : "";
-              console.error("Reporting window update failed. Web API:", apiError, "Flow:", flowError);
+              if (xhr && xhr.status === 0) rwLog("status 0 usually means the request never reached the flow: blocked by CORS/network, or the URL is a placeholder for this environment.");
+              if (/not enabled|Disabled/i.test(flowError)) rwLog("the flow itself is turned OFF in this environment: open it in Power Automate and click Turn on.");
+              else if (xhr && xhr.status === 401) rwLog("401 from the flow means the trigger URL signature (sig=...) no longer matches: the flow was re-saved and the URL must be copied again.");
+              if (xhr && xhr.status === 404) rwLog("404 from the flow means that workflow id does not exist in this environment.");
+              rwLog("RESULT: nothing saved. Web API attempt:", apiError, "| flow attempt:", flowError);
               showErrorNotification("Could not update the reporting window. Web API: " + apiError + ". Flow: " + flowError + "." + hint);
             },
           });
         }
         if (typeof webapi === "undefined" || !webapi.safeAjax) {
+          rwLog("step 1 skipped: portal Web API helper (portalwebapihelper) not available on this page.");
           viaFlow("not available on this page");
           return;
         }
+        var patchUrl = "/_api/ecm_reportingwindowses(" + windowData.id + ")";
+        rwLog("step 1: PATCH", patchUrl, "| payload:", JSON.stringify({ ecm_status: status }));
         webapi.safeAjax({
           type: "PATCH",
           contentType: "application/json",
-          url: "/_api/ecm_reportingwindowses(" + windowData.id + ")",
+          url: patchUrl,
           data: JSON.stringify({ ecm_status: status }),
-          success: function () { applied("webapi"); },
+          success: function (data, textStatus, xhr) {
+            rwLog("PATCH response: HTTP " + (xhr && xhr.status));
+            applied("webapi");
+          },
           error: function (xhr) {
-            viaFlow(describe(xhr));
+            var apiError = describe(xhr);
+            rwLog("PATCH failed:", apiError, "| body:", body(xhr));
+            if (xhr && xhr.status === 404) rwLog("404 on the Web API means the table is not enabled for the portal Web API: add site setting Webapi/ecm_reportingwindows/enabled = true and Webapi/ecm_reportingwindows/fields = ecm_status (or the entity set name differs from ecm_reportingwindowses).");
+            if (xhr && xhr.status === 403) rwLog("403 on the Web API means the Web API is enabled but this user's web role lacks Write on ecm_reportingwindows (table permissions).");
+            if (xhr && xhr.status === 400) rwLog("400 on the Web API usually means ecm_status is not in the Webapi/ecm_reportingwindows/fields site setting, or the value does not fit the column.");
+            viaFlow(apiError);
           },
         });
         pendingToggle = null;
